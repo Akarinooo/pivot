@@ -1,0 +1,12 @@
+yfinance>=0.2.40
+pandas>=2.0
+python-dotenv>=1.0
+requests>=2.31
+anthropic>=0.70
+fastapi>=0.110
+uvicorn>=0.29
+pywebview>=5.0
+winotify>=1.1
+pyinstaller>=6.0
+# optional: only needed when moomoo OpenD is running
+moomoo-api>=9.0

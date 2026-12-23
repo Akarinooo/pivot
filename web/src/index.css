@@ -1,0 +1,63 @@
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+
+/* Calm dark theme. One accent (emerald); red is reserved for losses/negative state. */
+@theme {
+  --font-sans: "Geist Variable", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+  --color-ink: #0b0d0c;
+  --color-panel: #111413;
+  --color-raised: #171b19;
+  --color-line: rgb(255 255 255 / 0.07);
+  --color-fg: #e8ecea;
+  --color-dim: #9aa39f;
+  --color-faint: #6b7470;
+  --color-accent: #3ecf8e;
+  --color-accent-ink: #062a1a;
+  --color-down: #f0616d;
+  --color-warn: #e8b04a;
+  --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html { color-scheme: dark; }
+html, body, #root { min-height: 100dvh; }
+body {
+  margin: 0;
+  background: radial-gradient(900px 420px at 60% -120px, rgb(62 207 142 / 0.045), transparent 70%), var(--color-ink);
+  color: var(--color-fg);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+select option { background: var(--color-panel); color: var(--color-fg); }
+.num { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+
+/* quiet card: static border, a slight lift on hover (mouse only) */
+.card {
+  background: var(--color-panel);
+  transition: border-color 0.2s ease-out, box-shadow 0.2s ease-out;
+}
+@media (hover: hover) {
+  .card:hover { border-color: rgb(255 255 255 / 0.12); box-shadow: 0 12px 30px -20px rgb(0 0 0 / 0.92); }
+}
+
+.shimmer {
+  background: linear-gradient(90deg, rgb(255 255 255 / 0.03) 0%, rgb(255 255 255 / 0.075) 50%, rgb(255 255 255 / 0.03) 100%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s ease-in-out infinite;
+}
+@keyframes shimmer { to { background-position: -200% 0; } }
+
+@keyframes tape { to { transform: translateX(-50%); } }
+.tape { animation: tape 40s linear infinite; will-change: transform; }
+.tape:hover { animation-play-state: paused; }
+
+::-webkit-scrollbar { width: 9px; height: 9px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: rgb(255 255 255 / 0.09); border-radius: 999px; }
+::-webkit-scrollbar-thumb:hover { background: rgb(255 255 255 / 0.18); }
+
+@media (prefers-reduced-motion: reduce) {
+  .tape, .shimmer { animation: none; }
+  *, *::before, *::after { transition-duration: 0.01ms !important; }
+}
