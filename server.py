@@ -161,6 +161,7 @@ def warmup():
         s = snap()
         live.start(provider(), holdings())
         from api_insights import get_today
+        from api_market import calendar, get_backtest, get_exposure, rotation, switch
         _safe(get_today)
         log.info("home warm-up done in %.1fs", time.time() - t0)
         jobs = [econ, lambda: calendar(), lambda: rotation("1y"), lambda: get_exposure(),

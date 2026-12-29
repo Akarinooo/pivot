@@ -15,9 +15,9 @@ jobs:
           python-version: "3.12"
       - name: Install Python test dependencies
         run: |
-          pip install pytest httpx yfinance pandas python-dotenv requests anthropic fastapi uvicorn
+          pip install pytest httpx yfinance pandas python-dotenv requests anthropic fastapi uvicorn moomoo-api
       - name: Run core tests
-        run: pytest tests/test_pivot_core.py -v
+        run: python -m pytest tests/test_pivot_core.py -v
 
   frontend-build:
     runs-on: ubuntu-latest
