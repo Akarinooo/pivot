@@ -499,6 +499,7 @@ def test_market_beta_scales_the_crash_estimate():
     assert risk.market_beta(r.head(50), 100 * (1 + r).cumprod()) is None
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows app packages only")
 def test_redirected_appdata_is_detected(tmp_path, monkeypatch):
     from core import config
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
@@ -509,3 +510,30 @@ def test_redirected_appdata_is_detected(tmp_path, monkeypatch):
     private.mkdir(parents=True)
     assert config._redirected(private) is True
     assert not list(private.iterdir())
+
+
+def test_warmup_jobs_all_run(monkeypatch):
+    """Warm-up errors are swallowed, so a name lost in a refactor would go unnoticed."""
+    import api_insights
+    import api_market
+    import server
+    ran, errors = [], []
+
+    def safe(f):
+        try:
+            return f()
+        except Exception as e:
+            errors.append(repr(e))
+    monkeypatch.setattr(server, "_safe", safe)
+    monkeypatch.setattr(server, "snap", lambda: {"positions": [{"code": "NVDA", "signal": "TRIM / EXIT"}]})
+    monkeypatch.setattr(server, "provider", lambda: None)
+    monkeypatch.setattr(server.live, "start", lambda *a: None)
+    monkeypatch.setattr(api_insights, "get_today", lambda: None)
+    for mod, names in ((server, ("econ", "plan_backtest", "facts")),
+                       (api_market, ("calendar", "rotation", "get_exposure", "get_backtest", "switch"))):
+        for name in names:
+            monkeypatch.setattr(mod, name, lambda *a, n=name, **k: ran.append(n))
+    server.warmup()
+    assert errors == []
+    assert sorted(ran) == sorted(["econ", "plan_backtest", "facts", "calendar", "rotation", "get_exposure",
+                                  "get_backtest", "switch"])
