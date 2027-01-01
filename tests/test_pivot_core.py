@@ -537,3 +537,228 @@ def test_warmup_jobs_all_run(monkeypatch):
     assert errors == []
     assert sorted(ran) == sorted(["econ", "plan_backtest", "facts", "calendar", "rotation", "get_exposure",
                                   "get_backtest", "switch"])
+
+
+# ---------------- Dip calls stay put ----------------
+
+NY = dt.timezone(dt.timedelta(hours=-5))
+
+
+def _dip_frame(tail, n=260):
+    """SPY + AMD: an old high of 200, then flat at 140, then `tail` closes. Ends on Thu 31 Dec 2026."""
+    idx = pd.bdate_range(end="2026-12-31", periods=n)
+    px = [200.0] * 30 + [140.0] * (n - 30 - len(tail)) + list(tail)
+    return pd.DataFrame({"AMD": px, "SPY": 100.0}, index=idx)
+
+
+def _dip_pol(**targets):
+    p = policy.get()
+    return {**p, "targets": {**p["targets"], "stock_cap": 1.0, "sleeve_cap": None, "sector_cap": 1.0, "max_stocks": None, **targets}}
+
+
+def _radar(close, today, pol=None, values=None, **kw):
+    return dips.radar(["AMD"], close, values or {"AMD": 500.0, "VOO": 9500.0}, {}, {"AMD"}, pol or _dip_pol(), today=today, **kw)["rows"][0]
+
+
+@pytest.fixture
+def no_calls():
+    for k in ("dip_suggestions", "dip_log", "plan_log", "alerts_sent"):
+        store.set_setting(k, [])
+    yield
+    for k in ("dip_suggestions", "dip_log", "plan_log", "alerts_sent"):
+        store.set_setting(k, [])
+
+
+def test_dip_rule_uses_finished_us_closes_only():
+    f = _dip_frame([141.0])
+    mid = dt.datetime(2026, 12, 31, 11, 0, tzinfo=NY)
+    assert dips.completed(f, mid).index[-1].date() == dt.date(2026, 12, 30)
+    assert dips.completed(f, mid.replace(hour=16, minute=20)).index[-1].date() == dt.date(2026, 12, 31)
+    assert dips.completed(f, dt.datetime(2027, 1, 1, 0, 10, tzinfo=NY)).index[-1].date() == dt.date(2026, 12, 31)
+    # days the US was shut, filled forward from another market's calendar, must not move the average
+    shut = f.reindex(f.index.union(pd.to_datetime(["2026-12-26", "2026-12-27"])))
+    shut["AMD"] = shut["AMD"].ffill()
+    pd.testing.assert_frame_equal(dips.completed(shut, mid), dips.completed(f, mid), check_freq=False)
+
+
+def test_dip_call_stays_open_through_flicker_then_expires(no_calls):
+    base = [142.0] * 4
+    days = [(141.0, 28), (139.0, 29), (152.0, 30), (139.0, 31)]  # met, under the average, out of range, under
+    d0 = None
+    for i, (px, day) in enumerate(days):
+        today = dt.date(2026, 12, day)
+        full = _dip_frame(base + [p for p, _ in days[:i + 1]])
+        full.index = pd.bdate_range(end=f"2026-12-{day}", periods=len(full))
+        row = _radar(full, today)
+        dips.note_suggestions([row], 600.0, 1.3, today=today)
+        assert row["rule_met"] is (i == 0)
+        assert row["qualifies"] and row["suggested_sgd"] == 200
+        d0 = d0 or today
+    assert [s["date"] for s in dips.suggestions()] == [d0.isoformat()]  # one call, not several
+    assert dips.open_calls(dt.date(2027, 1, 7)) and not dips.open_calls(dt.date(2027, 1, 8))
+    assert _radar(full, dt.date(2027, 1, 8))["qualifies"] is False
+
+
+def test_dip_call_window_extends_while_rule_is_met_and_can_recall(no_calls):
+    f = _dip_frame([142.0] * 4 + [141.0])
+    store.set_setting("dip_suggestions", [{"ticker": "AMD", "date": "2026-12-16", "sgd": 200.0, "price": 141.0, "drawdown": -0.3,
+                                           "voo_price": 600.0, "usdsgd": 1.3, "status": "pending", "last_met": "2026-12-24"}])
+    dips.note_suggestions([_radar(f, dt.date(2027, 1, 1))], 600.0, 1.3, today=dt.date(2027, 1, 1))
+    s = dips.suggestions()
+    assert len(s) == 1 and dips.open_until(s[0]) == dt.date(2027, 1, 10)
+    # an old call that ran out unanswered does not silence a stock that meets the rule today
+    s[0].update(status="skipped", last_met="2026-12-16")
+    store.set_setting("dip_suggestions", s)
+    dips.note_suggestions([_radar(f, dt.date(2027, 1, 1))], 600.0, 1.3, today=dt.date(2027, 1, 1))
+    assert len(dips.suggestions()) == 2
+
+
+def test_open_dip_call_still_obeys_limits_and_not_buying(no_calls):
+    f = _dip_frame([142.0] * 4 + [141.0])
+    today = dt.date.today()
+    f.index = pd.bdate_range(end=today, periods=len(f))
+    dips.note_suggestions([_radar(f, today)], 600.0, 1.3, today=today)
+    less = _radar(f, today, _dip_pol(stock_cap=0.06))  # room: (0.06*10000-500)/0.94 = 106
+    assert less["qualifies"] and less["suggested_sgd"] == 106
+    none = _radar(f, today, _dip_pol(stock_cap=0.05))
+    assert none["qualifies"] and none["suggested_sgd"] == 0 and none["blocked"].startswith("Blocked")
+    dips.mark_skipped("AMD")
+    row = _radar(f, today)
+    assert row["qualifies"] is False and row["passed"] == today.isoformat()
+    dips.note_suggestions([row], 600.0, 1.3, today=today)
+    assert len(dips.suggestions()) == 1
+
+
+def test_dip_alert_once_per_call(no_calls, monkeypatch):
+    from core import alerts
+    sent = []
+    monkeypatch.setattr(alerts, "notify", lambda *a: sent.append(a))
+    row = {"ticker": "AMD", "drawdown": -0.28, "suggested_sgd": 180.0, "call": {"date": "2027-01-01", "until": "2027-01-10"}}
+    cal = pd.DataFrame(columns=["when", "event"])
+    for _ in range(2):
+        alerts.check(lambda: {"positions": []}, lambda: cal, None, lambda: [row])
+    assert len(sent) == 1 and "Open until 10 Jan" in sent[0][1]
+
+
+def test_dip_calls_feed_every_screen_and_sample_mode_logs_nothing(no_calls, monkeypatch):
+    import api_dips
+    import server
+    f = _dip_frame([142.0] * 4 + [141.0])
+    f.index = pd.bdate_range(end=dt.date.today() - dt.timedelta(days=1), periods=len(f))
+    f["VOO"] = 600.0
+    snap = {"positions": [{"code": "AMD", "value_sgd": 500.0, "last": 139.5}, {"code": "VOO", "value_sgd": 9500.0, "last": 600.0}],
+            "close": f, "usdsgd": 1.3}
+    monkeypatch.setattr(server, "snap", lambda: snap)
+    monkeypatch.setattr(server, "sector", lambda t: None)
+    monkeypatch.setattr(server, "lookthrough_sectors", lambda p: {"weights": {}})
+    monkeypatch.setattr(api_dips, "next_earnings", lambda t: None)
+    monkeypatch.setattr(api_dips, "cached", lambda key, ttl, fn, **k: fn())
+    monkeypatch.setattr(api_dips.YFinanceProvider, "history", lambda self, t, p: (f, None))
+    monkeypatch.setattr(policy, "get", lambda p=_dip_pol(): p)
+    monkeypatch.setattr(server, "provider", lambda: object())  # sample mode
+    assert api_dips.dips_due() == [] and dips.suggestions() == []
+    broker = type("P", (), {"_q": 1, "highs": lambda self, t: {"AMD": (150.0, 200.0)}})()  # live price has bounced to -25%
+    monkeypatch.setattr(server, "provider", lambda: broker)
+    due = api_dips.dips_due()
+    assert [d["ticker"] for d in due] == ["AMD"] and due[0]["live_price"] == 139.5
+    broker.highs = lambda t: {"AMD": (170.0, 200.0)}  # a big move in the session cannot hide an open call
+    assert len(api_dips.dips_due()) == 1 and len(dips.suggestions()) == 1
+
+
+def test_alerts_do_not_repeat_or_silence_each_other(no_calls, monkeypatch):
+    from core import alerts
+    sent = []
+    monkeypatch.setattr(alerts, "notify", lambda *a: sent.append(a[0]))
+    row = {"ticker": "AMD", "drawdown": -0.28, "suggested_sgd": 180.0, "call": {"date": "2027-01-01", "until": "2027-01-10"}}
+
+    def broken():
+        raise RuntimeError("offline")
+    for _ in range(3):  # moomoo and the calendar fail after the dip alert went out
+        alerts.check(broken, broken, None, lambda: [row])
+    assert len(sent) == 1
+    alerts.check(lambda: {"positions": []}, broken, lambda: {"lines": [], "memo_text": "x"}, broken)
+    assert sent[-1] == "Monthly plan ready"
+    store.set_setting("alerts_sent", ["dip|AMD|2027-01"])  # sent by the version before this one
+    alerts.check(broken, broken, None, lambda: [row])
+    assert len(sent) == 2
+
+
+def test_year_old_dip_calls_reach_the_grade(no_calls):
+    old = (dt.date.today() - dt.timedelta(days=400)).isoformat()
+    store.set_setting("dip_suggestions", [{"ticker": "AMD", "date": old, "sgd": 200.0, "price": 100.0, "drawdown": -0.3,
+                                           "voo_price": 500.0, "usdsgd": 1.3, "status": "skipped"}])
+    dips.note_results(dips.outcomes({"AMD": 110.0, "VOO": 600.0}, 1.3))
+    assert grades._live_records()["Dip buys"]["judged"] == 1
+    assert dips.suggestions()[0]["rule_vs_voo"] == pytest.approx(1.1 / 1.2 - 1)
+
+
+def test_badges_and_chart_use_days_the_stock_traded(monkeypatch):
+    from core import portfolio
+    us = pd.bdate_range(end="2026-12-31", periods=300)
+    idx = us.union(us[::20] + pd.Timedelta(days=1)).union(us[::5] + pd.Timedelta(days=1))
+    px = pd.Series(np.linspace(100, 200, len(us)), index=us)
+    f = pd.DataFrame({"NVDA": px, "SPY": px, "^STI": 1.0, "SGD=X": 1.3}, index=idx)
+    seen = []
+    monkeypatch.setattr(portfolio, "position_signal", lambda p, b, n: (seen.append(p.dropna()), ("WATCH", 0, []))[1])
+
+    class P:
+        def positions(self): return pd.DataFrame([{"code": "NVDA", "qty": 1.0, "cost_price": 100.0}])
+        def history(self, t, p): return f, None
+        def quotes(self, t): return pd.Series({"NVDA": 200.0})
+    s = portfolio.snapshot(P())
+    assert len(seen[0]) == 300 and len(s["close"]["NVDA"].dropna()) > 300
+    assert len(s["traded"]["NVDA"].dropna()) == 300
+
+
+def test_failed_fund_sector_lookup_is_not_kept_or_hidden(no_calls, monkeypatch):
+    from core import lookthrough
+    top = pd.DataFrame({"Name": ["NVIDIA"], "Holding Percent": [0.09]}, index=["NVDA"])
+    state = {"sw": {}, "calls": 0}
+
+    class FD:
+        top_holdings = top
+        @property
+        def sector_weightings(self): return state["sw"]
+
+    class Tk:
+        def __init__(self, t): state["calls"] += 1
+        funds_data = FD()
+    monkeypatch.setattr(lookthrough.yf, "Ticker", Tk)
+    monkeypatch.setattr(lookthrough, "PAUSE", 0)
+    store.set_setting("fund_last_good", {})
+    lookthrough._partial.clear(); cache.clear()
+    pos = [{"code": "QQQ", "value_sgd": 1000.0}]
+    assert lookthrough.missing_sectors(pos) == ["QQQ"]
+    n = state["calls"]
+    lookthrough.fund("QQQ"); assert state["calls"] == n  # no hammering while it is down
+    # an unknown sector can never turn into spare room
+    f = _dip_frame([142.0] * 4 + [141.0])
+    row = _radar(f, dt.date(2027, 1, 1), _dip_pol(sector_cap=0.45), sectors={"AMD": "Technology"},
+                 sector_w={"Technology": 0.30, "Other": 0.20}, unknown=["QQQ"])
+    assert row["suggested_sgd"] == 0 and "No sector data for QQQ" in row["blocked"]
+    # Yahoo is back: the next try is used, and kept for when it fails again
+    state["sw"] = {"technology": 0.6, "healthcare": 0.4}
+    lookthrough._partial.clear()
+    assert lookthrough.sector_weights(pos)["Technology"] == pytest.approx(0.6)
+    state["sw"] = {}; cache.clear()
+    assert lookthrough.sector_weights(pos)["Technology"] == pytest.approx(0.6) and lookthrough.missing_sectors(pos) == []
+
+
+def test_one_empty_yahoo_answer_is_asked_again(monkeypatch):
+    from core import lookthrough, research
+    answers = [{}, {"technology": 1.0}]
+
+    class Tk:
+        def __init__(self, t): pass
+        @property
+        def funds_data(self):
+            return type("FD", (), {"sector_weightings": answers.pop(0), "top_holdings": pd.DataFrame()})()
+    monkeypatch.setattr(lookthrough.yf, "Ticker", Tk)
+    monkeypatch.setattr(lookthrough, "PAUSE", 0)
+    store.set_setting("fund_last_good", {}); lookthrough._partial.clear(); cache.clear()
+    assert lookthrough.missing_sectors([{"code": "VOO", "value_sgd": 1.0}]) == []
+    # an answer without a sector is an error, not "no sector" for a week
+    monkeypatch.setattr(research.yf, "Ticker", lambda t: type("T", (), {"info": {"quoteType": "EQUITY"}})())
+    assert lookthrough.stock_sector("JPM") is None
+    monkeypatch.setattr(research.yf, "Ticker", lambda t: type("T", (), {"info": {"quoteType": "EQUITY", "sector": "Financial Services"}})())
+    assert lookthrough.stock_sector("JPM") == "Financial Services"

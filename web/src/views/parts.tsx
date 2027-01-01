@@ -88,7 +88,8 @@ export function formatOrderCopy(l: OrderPriceFields): string {
 
 export type DipRow = { ticker: string; held: boolean; price: number; high_52w: number; drawdown: number; sma200: number; above_200d: boolean;
   qualifies: boolean; near: boolean; suggested_sgd: number; blocked: string | null; why: string[]; next_earnings: string | null;
-  sector: string | null; grade: Grade };
+  sector: string | null; grade: Grade; rule_met: boolean; as_of: string; live_price: number | null; passed: string | null; held_back?: boolean; cooldown: boolean;
+  call: { date: string; until: string; drawdown: number; price: number } | null };
 export type DipLog = { ticker: string; date: string; sgd: number; value_now: number; voo_alt: number; vs_voo: number; days: number; judged: boolean;
   id?: string; own?: boolean; note?: string; price: number };
 export type DipSug = { ticker: string; date: string; sgd: number; status: "pending" | "followed" | "skipped"; auto?: boolean; bought_sgd?: number; by_choice?: boolean;
@@ -111,7 +112,7 @@ export function DipCalls({ d, busy, onSkip, onRemove }: { d: Dips; busy?: string
       {d.suggestions.length > 0 && (
         <div className="mt-5">
           <h4 className="text-sm text-dim">Rule calls and what you did</h4>
-          <p className="mt-1 text-xs text-faint">Checked automatically against your moomoo fills for 10 days after each call; "I bought this" marks it by hand. Skipped calls are still tracked to show what following the rule would have done.</p>
+          <p className="mt-1 text-xs text-faint">Checked automatically against your moomoo fills while each call is open; "I bought this" marks it by hand. Skipped calls are still tracked to show what following the rule would have done.</p>
           <ul className="mt-2 grid gap-1.5">
             {d.suggestions.slice().reverse().map((g) => (
               <li key={g.ticker + g.date} className="num flex flex-wrap items-center justify-between gap-2 rounded-lg bg-raised px-3 py-1.5 text-sm">

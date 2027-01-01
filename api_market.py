@@ -95,7 +95,7 @@ def history(ticker: str, period: str = "1y"):
     import server
     s = server.snap()
     if ticker in s["close"]:
-        series = s["close"][ticker].dropna()
+        series = s["traded"][ticker].dropna()
     else:
         series = cached(f"hist:{ticker}", 6 * 3600, lambda: YFinanceProvider().history([ticker, BENCHMARK], "2y")[0][ticker].dropna())
     days = {"3mo": 63, "6mo": 126, "1y": 252, "2y": 504}.get(period, 252)
@@ -205,7 +205,7 @@ def get_backtest(horizon: int = 20):
         codes = server.holdings()
         pairs = [(c, *bench_for(c)) for c in codes]
         benches = {b for _, b, _ in pairs}
-        close = YFinanceProvider().history(sorted(set(codes) | benches), "3y")[0].ffill()
+        close = YFinanceProvider().history(sorted(set(codes) | benches), "3y")[0]  # not filled: each stock is replayed on its own trading days
         return backtest.run(close, pairs, horizon)
     return server.clean(cached(f"backtest:{server.src_key()}:{horizon}", DAY, compute))
 

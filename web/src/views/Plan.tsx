@@ -396,8 +396,11 @@ function DipPanel({ live, onMutate }: { live: boolean; onMutate?: () => void }) 
     finally { setBusy(null); }
   };
   if (error) return <ErrorState message={error} onRetry={reload} />;
-  const qual = data?.rows.filter((r) => r.qualifies) ?? [];
-  const watch = data?.rows.filter((r) => !r.qualifies) ?? [];
+  // A card is a call you can act on. A dip with no room under your limits stays in the table, with the reason below it.
+  const isCall = (r: Dips["rows"][number]) => r.qualifies && (r.call != null || r.suggested_sgd > 0);
+  const qual = data?.rows.filter(isCall) ?? [];
+  const watch = data?.rows.filter((r) => !isCall(r)) ?? [];
+  const noRoom = watch.filter((r) => r.qualifies && r.blocked);
   const lim = data?.limits;
   const trigPct = data ? Math.abs(Math.round(data.cfg.trigger * 100)) : 25;
   const coolMo = data ? Math.round(data.cfg.cooldown_days / 30) : 6;
@@ -406,7 +409,7 @@ function DipPanel({ live, onMutate }: { live: boolean; onMutate?: () => void }) 
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="max-w-[72ch]">
           <h3 className="flex items-center gap-2 font-semibold">Dip buys (extra savings, outside the monthly deposit) {data && <GradeBadge grade={data.grade} />}</h3>
-          <p className="mt-1 text-sm text-dim">Rule: a stock {trigPct}%+ below its 52-week high that is still above its 200-day average. Amount scales with depth
+          <p className="mt-1 text-sm text-dim">Rule: a stock {trigPct}%+ below its 52-week high that is still above its 200-day average, checked once a day after the US close. A call then stays open for at least 10 days. Amount scales with depth
             {data && <> ({data.cfg.tiers.slice().reverse().map(([d, a]) => `S$${a} at ${Math.round(d * 100)}%`).join(", ")})</>}, one buy per stock per {coolMo} months. Grade C: see the test result below.</p>
           {data && lim && (
             <p className="mt-2 text-xs text-dim">Limits in force: at most {fmtSGD(data.cfg.monthly_cap)} a month in dip buys; no stock over {Math.round(lim.stock_cap * 100)}% of your portfolio; no sector over {Math.round(lim.sector_cap * 100)}% counting what is inside your funds.
@@ -419,7 +422,7 @@ function DipPanel({ live, onMutate }: { live: boolean; onMutate?: () => void }) 
       {actErr && <p role="alert" className="mt-3 text-sm text-down">{actErr}</p>}
       {!data ? <Skeleton className="mt-4 h-32" /> : (
         <>
-          {qual.length === 0 ? <p className="mt-4 text-sm text-dim">No stock meets the rule right now.</p> : (
+          {qual.length === 0 ? <p className="mt-4 text-sm text-dim">No open dip calls.</p> : (
             <motion.ul variants={stagger.parent} initial="hidden" animate="show" className="mt-4 grid gap-3 md:grid-cols-2">
               {qual.map((r) => (
                 <motion.li key={r.ticker} variants={stagger.child} className="rounded-xl bg-raised p-4 ring-1 ring-line">
@@ -428,7 +431,9 @@ function DipPanel({ live, onMutate }: { live: boolean; onMutate?: () => void }) 
                       <span className="text-xs font-normal text-dim">{r.held ? "you hold" : "watchlist"}{r.sector ? ` · ${r.sector}` : ""}</span></span>
                     <span className="num text-sm"><Delta v={r.drawdown} /> <span className="text-faint">from high</span></span>
                   </div>
-                  <p className="mt-1 text-sm text-dim">{r.why[r.why.length - 1]}. Price US${r.price.toFixed(2)}, 52-week high US${r.high_52w.toFixed(2)}, 200-day US${r.sma200.toFixed(2)}.</p>
+                  <p className="mt-1 text-sm text-dim">{r.call ? <>Called {fmtDate(r.call.date)}, <span className="text-fg">open until {fmtDate(r.call.until)}</span>. </> : null}At the {fmtDate(r.as_of)} close: US${r.price.toFixed(2)}, 52-week high US${r.high_52w.toFixed(2)}, 200-day average US${r.sma200.toFixed(2)}.{r.live_price != null && <> Now US${r.live_price.toFixed(2)}.</>}</p>
+                  {!r.rule_met && <p className="mt-1 text-xs text-dim">{r.above_200d ? "It has since risen out of the dip range" : "It has since slipped below its 200-day average"}. The call stays open: in past data, these quick changes made no clear difference to results.</p>}
+                  {r.why.filter((w) => w.startsWith("At your ")).map((w) => <p key={w} className="mt-1 text-xs text-warn">{w}</p>)}
                   {r.next_earnings && <p className="mt-1 text-xs text-warn">Next earnings {fmtDate(r.next_earnings)}: prices often swing sharply around reports.</p>}
                   {r.blocked && <p className="mt-1 text-xs text-warn">{r.blocked}</p>}
                   {r.suggested_sgd > 0 && live && (
@@ -457,12 +462,13 @@ function DipPanel({ live, onMutate }: { live: boolean; onMutate?: () => void }) 
                     <td className="text-right"><Delta v={r.drawdown} /></td>
                     <td className="text-right text-xs text-dim">{r.above_200d ? "above 200-day" : "below 200-day"}</td>
                     <td className="num hidden text-right text-xs text-dim sm:table-cell">{r.next_earnings ? fmtDate(r.next_earnings) : "-"}</td>
-                    <td className="text-right text-xs text-dim">{r.near ? "close: within 5% of trigger" : r.above_200d ? "no dip" : "trend broken, skipped"}</td>
+                    <td className="text-right text-xs text-dim">{r.qualifies ? (r.cooldown ? "already dip-bought" : "dip, but no room") : r.passed ? `you passed ${fmtDate(r.passed)}` : r.held_back ? "held back: price check" : r.near ? "close: within 5% of trigger" : r.above_200d ? "no dip" : "trend broken, skipped"}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          {noRoom.map((r) => <p key={r.ticker} className="mt-2 text-xs text-dim">{r.ticker} meets the rule, but gets no amount. {r.blocked!.replace("Blocked: ", "")}.</p>)}
           <OwnDipForm onSaved={() => { reload(); onMutate?.(); }} coolMo={coolMo} />
           <DipCalls d={data} busy={busy} onSkip={skip} onRemove={remove} />
         </>

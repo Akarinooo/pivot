@@ -67,8 +67,10 @@ def _cash_flows(p, start):
 def get_lookthrough():
     from server import snap
     pos = snap()["positions"]
-    val, ts = cached_with_ts("insights:lookthrough:" + ",".join(sorted(p["code"] for p in pos)), 3600,
-                             lambda: lookthrough.summary(pos), max_stale=DAY)
+    key = "insights:lookthrough:v2:" + ",".join(sorted(p["code"] for p in pos))
+    val, ts = cached_with_ts(key, 3600, lambda: lookthrough.summary(pos), max_stale=DAY)
+    if val.get("missing"):  # a failed lookup must not stand for an hour
+        val, ts = cached_with_ts(key + ":retry", 60, lambda: lookthrough.summary(pos), persist=False, max_stale=120)
     return _clean({**val, "as_of": _iso_ts(ts)})
 
 
@@ -514,18 +516,20 @@ def get_today():
                            "detail": l["why"], "link": "portfolio", **({"ticker": l["name"]} if l["kind"] == "stock" else {})}
 
         def dips_():
-            try:
-                server.dip_reconcile()
-            except Exception as e:
-                errors["needs.dip_reconcile"] = _why(e)
-            pend = {s["ticker"] for s in dips.suggestions() if s["status"] == "pending"}
-            for row in server.dip_radar()["rows"]:
-                if row["qualifies"] and row["suggested_sgd"] > 0 and row["ticker"] in pend:
+            for row in server.dip_calls()["rows"]:
+                c = row["call"]
+                if not c or row["cooldown"]:  # already bought: nothing to decide
+                    continue
+                until = f"{dt.date.fromisoformat(c['until']):%d %b}".lstrip("0")
+                if row["suggested_sgd"] > 0:
                     yield {"kind": "dip", "severity": "action", "ticker": row["ticker"], "link": "plan", "plan_tab": "month",
-                           "title": f"Dip buy call: {row['ticker']}, S${row['suggested_sgd']:.0f}",
-                           "detail": f"{row['ticker']} is {abs(row['drawdown']):.0%} below its 52-week high and above its "
-                                     f"200-day average. The rule suggests S${row['suggested_sgd']:.0f} from extra savings "
-                                     f"(grade {row['grade']}, on trial)."}
+                           "title": f"Dip buy call: {row['ticker']}, up to S${row['suggested_sgd']:.0f}",
+                           "detail": f"Open until {until}. {row['ticker']} is {abs(row['drawdown']):.0%} below its 52-week high "
+                                     f"at the last close. Optional, from extra savings (grade {row['grade']}, on trial)."}
+                else:
+                    yield {"kind": "dip", "severity": "review", "ticker": row["ticker"], "link": "plan", "plan_tab": "month",
+                           "title": f"Dip call on hold: {row['ticker']}",
+                           "detail": f"{row['blocked'] or 'No room under your limits today'}. The call is open until {until}."}
 
         def deposit_():
             p, d = L["plan"](), L["dep"]()

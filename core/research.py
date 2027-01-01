@@ -152,6 +152,8 @@ def sector_of(ticker, strict=False):
         return None
     if info.get("quoteType") == "ETF":  # funds have no sector; use their category
         return f"ETF: {info.get('category') or 'Index'}"
+    if strict and not info.get("sector"):  # an incomplete answer must not be kept as "no sector"
+        raise RuntimeError(f"no Yahoo sector for {ticker}")
     return info.get("sector")
 
 

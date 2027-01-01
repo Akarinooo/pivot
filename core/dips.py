@@ -3,12 +3,17 @@
 Rule: stock is 25%+ below its 52-week high AND still above its 200-day average. The first study (78 hand-picked
 large stocks) looked strong; the broader point-in-time test that replaced it (core/slice_evidence.json,
 research/dip_slice) found the typical buy lags VOO and a few big winners carry the average.
+The rule is judged on finished US daily closes only. A call, once made, stays open for FOLLOW_WINDOW_DAYS after the last
+close that met the rule: 80% of past calls flicker within 7 trading days, with no detectable difference in results
+(research/dip_slice/hold_open.py).
 Fires about twice a year across ~13 stocks. Capped by the policy's single-stock, sleeve (when dips count in the sleeve)
 and look-through sector limits. Not financial advice: the user's own rule, applied mechanically.
 """
 import datetime as dt
 import re
+import threading
 import uuid
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -17,11 +22,25 @@ from core.funds import bucket_of, canonical_company, is_fund
 
 DEFAULTS = {"trigger": -0.25, "tiers": [[-0.45, 500.0], [-0.35, 350.0], [-0.25, 200.0]], "monthly_cap": 500.0,
             "cooldown_days": 182}
+FOLLOW_WINDOW_DAYS = 10  # calendar days a call stays open after the last close that met the rule
+PASS_QUIET_DAYS = 30  # after "Not buying", how long before the same stock can be called again
+LOCK = threading.RLock()  # alerts, Today and Plan all update the call log
 GRADE = "C"  # on trial: promising but shrinking edge, single-stock risk (core.grades)
 
 
 def cfg():
     return {**DEFAULTS, **store.setting("dip_cfg", {})}
+
+
+def completed(close, now=None, anchor="SPY"):
+    """Finished US trading days only. Drops days the US was shut (a shared price table also holds SGX and currency days,
+    and forward-filling those skews the 200-day average) and today's bar until 16:15 New York, when it is final."""
+    ny = ZoneInfo("America/New_York")
+    now = now.astimezone(ny) if now else dt.datetime.now(ny)
+    last = now.date() if now.time() >= dt.time(16, 15) else now.date() - dt.timedelta(days=1)
+    if anchor in close:
+        close = close[close[anchor].notna()]
+    return close[close.index.date <= last]
 
 
 def amount_for(dd, c):
@@ -46,8 +65,9 @@ def _room(cap, now, total):
     return max(0.0, (cap * total - now) / (1 - cap))
 
 
-def limit_caps(t, values, pol, sector, sector_w):
-    """[(S$ room, reason)] for each policy limit that applies to buying stock t."""
+def limit_caps(t, values, pol, sector, sector_w, unknown=None):
+    """[(S$ room, reason)] for each policy limit that applies to buying stock t.
+    unknown: holdings with no sector data, which would make a sector look emptier than it is."""
     lim = pol["targets"]
     total = sum(values.values())
     v = values.get(t, 0.0)
@@ -57,6 +77,8 @@ def limit_caps(t, values, pol, sector, sector_w):
         sleeve = sum(x for k, x in values.items() if bucket_of(k) == "sleeve")
         out.append((_room(lim["sleeve_cap"], sleeve, total),
                     f"Stocks are {sleeve / total if total else 0:.0%} of your portfolio vs your {lim['sleeve_cap']:.0%} sleeve limit"))
+    if unknown and lim["sector_cap"] < 1.0:
+        out.append((0.0, f"No sector data for {', '.join(unknown)} right now, so your {lim['sector_cap']:.0%} sector limit can't be checked"))
     w = next((x for k, x in (sector_w or {}).items() if sector and _norm(k) == _norm(sector)), None)
     if w is not None:
         out.append((_room(lim["sector_cap"], w * total, total),
@@ -104,7 +126,7 @@ def scan(close):
     return sorted(out, key=lambda r: r["drawdown"])
 
 
-def radar(stocks, close, values, earnings, held, pol, sectors=None, sector_w=None, today=None):
+def radar(stocks, close, values, earnings, held, pol, sectors=None, sector_w=None, today=None, unknown=None):
     """stocks: tickers to check. values: {ticker: SGD value} of current holdings. pol: the written policy.
     sectors: {ticker: sector}; sector_w: {sector: look-through weight of the whole portfolio}.
     Returns one row per stock with the rule check and an amount capped by the policy limits."""
@@ -116,6 +138,7 @@ def radar(stocks, close, values, earnings, held, pol, sectors=None, sector_w=Non
     budget_left = max(0.0, c["monthly_cap"] - used)
     last_buy = last_buys()
     rows = []
+    called, passed = open_calls(today), passed_recently(today)
     for t in stocks:
         if t not in close or close[t].dropna().shape[0] < 210:
             continue
@@ -124,15 +147,19 @@ def radar(stocks, close, values, earnings, held, pol, sectors=None, sector_w=Non
         dd = float(p.iloc[-1] / hi - 1)
         sma200 = float(p.rolling(200).mean().iloc[-1])
         above = bool(p.iloc[-1] > sma200)
-        qualifies = dd <= c["trigger"] and above
+        met = dd <= c["trigger"] and above
+        call = called.get(t)
+        qualifies = (met or bool(call)) and t not in passed
         why, amt, blocked, cooling, room_lim = [], 0.0, None, False, None
         if not above:
             why.append(f"Below its 200-day average ({p.iloc[-1]:.2f} vs {sma200:.2f}): the long-term trend has broken, so the rule skips it")
         if dd > c["trigger"]:
             why.append(f"{dd:.0%} from its 52-week high; the rule needs {c['trigger']:.0%} or deeper")
+        if met:
+            why.append(f"{abs(dd):.0%} below its 52-week high and above its 200-day average")
         if qualifies:
-            amt = amount_for(dd, c)
-            why.append(f"{dd:.0%} below its 52-week high and still above its 200-day average")
+            # an open call keeps the size it was made at; today's limits below can still only lower it
+            amt = float(call.get("base_sgd") or amount_for(call["drawdown"], c)) if call else amount_for(dd, c)
             lb = last_buy.get(canonical_company(t))
             if lb and (today - dt.date.fromisoformat(lb)).days < c["cooldown_days"]:
                 blocked, amt, cooling = f"Already dip-bought on {lb}; one buy per {c['cooldown_days'] // 30} months", 0.0, True
@@ -140,7 +167,7 @@ def radar(stocks, close, values, earnings, held, pol, sectors=None, sector_w=Non
             held_stock_count = sum(1 for k, v in values.items() if not is_fund(k) and v > 0)
             if max_stocks is not None and t not in held and held_stock_count >= max_stocks:
                 why.append(f"At your {max_stocks}-stock limit ({held_stock_count} held): sell one existing stock first before adding {t}")
-            lim_caps = limit_caps(t, values, pol, sectors.get(t), sector_w)
+            lim_caps = limit_caps(t, values, pol, sectors.get(t), sector_w, unknown)
             room_lim = min(r for r, _ in lim_caps)
             caps = [(budget_left, f"S${budget_left:.0f} left in this month's dip budget")] + lim_caps
             room, reason = min(caps, key=lambda x: x[0])
@@ -148,9 +175,11 @@ def radar(stocks, close, values, earnings, held, pol, sectors=None, sector_w=Non
                 blocked = blocked or (f"Reduced to S${room:.0f}: {reason}" if room >= 50 else f"Blocked: {reason}")
                 amt = room if room >= 50 else 0.0
         rows.append({"ticker": t, "held": t in held, "price": float(p.iloc[-1]), "high_52w": float(hi), "drawdown": dd,
-                     "sma200": sma200, "above_200d": above, "qualifies": qualifies, "suggested_sgd": round(amt, 0),
+                     "sma200": sma200, "above_200d": above, "qualifies": qualifies, "rule_met": met,
+                     "as_of": p.index[-1].date().isoformat(), "base_sgd": amount_for(dd, c), "call": call,
+                     "passed": passed.get(t), "suggested_sgd": round(amt, 0),
                      "blocked": blocked, "why": why, "next_earnings": earnings.get(t), "sector": sectors.get(t),
-                     "cooldown": cooling, "limit_room": room_lim, "grade": GRADE, "near": (not qualifies) and above and dd <= c["trigger"] + 0.05})
+                     "cooldown": cooling, "limit_room": room_lim, "grade": GRADE, "near": (not met) and above and dd <= c["trigger"] + 0.05})
     rows.sort(key=lambda r: (not r["qualifies"], not r["near"], r["drawdown"]))
     lim = pol["targets"]
     return {"rows": rows, "budget_left": budget_left, "used_this_month": used, "cfg": c, "stats": evidence.dip_stats(), "grade": GRADE,
@@ -207,7 +236,6 @@ def track(prices, fx_now):
 
 
 # ---------- did the user follow the suggestion? ----------
-FOLLOW_WINDOW_DAYS = 10
 MIN_EXTRA_USD = 20.0
 
 
@@ -215,20 +243,48 @@ def suggestions():
     return store.setting("dip_suggestions", [])
 
 
-def note_suggestions(rows, prices_voo, usdsgd, today=None):
-    """Log each new qualifying suggestion once (one open suggestion per stock per cooldown)."""
+def open_until(s):
+    """Last day a call can still be acted on."""
+    return dt.date.fromisoformat(max(s["date"], s.get("last_met") or "")) + dt.timedelta(days=FOLLOW_WINDOW_DAYS)
+
+
+def open_calls(today=None):
+    """{ticker: call} still waiting for a decision."""
     today = today or dt.date.today()
-    c = cfg()
+    return {s["ticker"]: {**s, "until": open_until(s).isoformat()} for s in suggestions()
+            if s["status"] == "pending" and today <= open_until(s)}
+
+
+def passed_recently(today=None):
+    """{ticker: date} the user said "Not buying" to, in the last PASS_QUIET_DAYS."""
+    today = today or dt.date.today()
+    out = {}
+    for s in suggestions():
+        day = s.get("passed_on") or s["date"]
+        if s.get("by_choice") and s["status"] == "skipped" and (today - dt.date.fromisoformat(day)).days < PASS_QUIET_DAYS:
+            out[s["ticker"]] = day
+    return out
+
+
+def note_suggestions(rows, prices_voo, usdsgd, today=None):
+    """Log each new call once, and keep an open one going while finished closes still meet the rule."""
+    today = today or dt.date.today()
     sug = suggestions()
     changed = False
     for r in rows:
-        if not (r["qualifies"] and r["suggested_sgd"] > 0):
+        if not (r["qualifies"] and r["rule_met"]):
             continue
-        recent = [s for s in sug if s["ticker"] == r["ticker"]
-                  and (today - dt.date.fromisoformat(s["date"])).days < c["cooldown_days"]]
-        if recent:
+        live = next((s for s in reversed(sug) if s["ticker"] == r["ticker"] and s["status"] == "pending"
+                     and today <= open_until(s)), None)
+        if live:
+            if r["as_of"] > (live.get("last_met") or ""):
+                live["last_met"] = r["as_of"]
+                changed = True
             continue
-        sug.append({"ticker": r["ticker"], "date": today.isoformat(), "sgd": r["suggested_sgd"], "price": r["price"],
+        if r["suggested_sgd"] <= 0:
+            continue
+        sug.append({"ticker": r["ticker"], "date": today.isoformat(), "last_met": r["as_of"], "sgd": r["suggested_sgd"],
+                    "base_sgd": r["base_sgd"], "price": r["price"],
                     "drawdown": r["drawdown"], "voo_price": prices_voo, "usdsgd": usdsgd, "status": "pending"})
         changed = True
     if changed:
@@ -246,7 +302,7 @@ def reconcile(deals, planned_by_month, usdsgd_on, voo_on, today=None):
         if s["status"] != "pending":
             continue
         d0 = pd.Timestamp(s["date"])
-        d1 = d0 + pd.Timedelta(days=FOLLOW_WINDOW_DAYS)
+        d1 = pd.Timestamp(open_until(s))
         fills = deals[(deals["code"] == s["ticker"]) & deals["side"].str.upper().str.contains("BUY")
                       & (deals["time"] >= d0) & (deals["time"] <= d1 + pd.Timedelta(days=1))] if not deals.empty else deals
         usd = float((fills["qty"] * fills["price"]).sum()) if len(fills) else 0.0
@@ -271,10 +327,10 @@ def reconcile(deals, planned_by_month, usdsgd_on, voo_on, today=None):
         store.set_setting("dip_log", entries[-200:])
 
 
-def mark_followed_manually(ticker, bought_sgd=None):
+def mark_followed_manually(ticker, bought_sgd=None, only_open=False):
     sug = suggestions()
     for s in reversed(sug):
-        if s["ticker"] == ticker and s["status"] in ("pending", "skipped"):
+        if s["ticker"] == ticker and s["status"] in (("pending",) if only_open else ("pending", "skipped")):
             s.update(status="followed", auto=False, **({"bought_sgd": float(bought_sgd)} if bought_sgd else {}))
             break
     store.set_setting("dip_suggestions", sug)
@@ -285,7 +341,7 @@ def mark_skipped(ticker):
     sug = suggestions()
     for s in reversed(sug):
         if s["ticker"] == ticker and s["status"] == "pending":
-            s.update(status="skipped", by_choice=True)
+            s.update(status="skipped", by_choice=True, passed_on=dt.date.today().isoformat())
             break
     store.set_setting("dip_suggestions", sug)
 
@@ -304,3 +360,14 @@ def outcomes(prices, fx_now):
         out.append({**s, "rule_value_now": would, "voo_alt": alt, "rule_vs_voo": would / alt - 1,
                     "days": (dt.date.today() - dt.date.fromisoformat(s["date"])).days})
     return out
+
+
+def note_results(results):
+    """Keep the result of calls that are a year old: core.grades reads it to lower the grade if live calls trail VOO."""
+    done = {(o["ticker"], o["date"]): o["rule_vs_voo"] for o in results if o.get("rule_vs_voo") is not None and o["days"] >= 365}
+    sug = suggestions()
+    new = [s for s in sug if s.get("rule_vs_voo") is None and (s["ticker"], s["date"]) in done]
+    for s in new:
+        s["rule_vs_voo"] = done[(s["ticker"], s["date"])]
+    if new:
+        store.set_setting("dip_suggestions", sug)

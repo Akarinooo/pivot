@@ -70,7 +70,7 @@ def provider():
             if _provider is None or hasattr(p, "_q"):
                 if upgrade:
                     # Only clear sample-derived keys; keep persisted Yahoo histories, sectors & look-through intact
-                    clear_prefixes(("snap:v2:yf", "backtest:yf:", "memo:", "quotes:", "costs:"))
+                    clear_prefixes(("snap:v3:yf", "backtest:yf:", "memo:", "quotes:", "costs:"))
                 _provider = p
         return _provider
 
@@ -122,7 +122,7 @@ def _sync_on_snap_change(s):
 
 def snap():
     # money totals must never be far out of date: at most 5 minutes old, even on reopen
-    s = cached(f"snap:v2:{src_key()}", 60, lambda: snapshot(provider()), max_stale=300)
+    s = cached(f"snap:v3:{src_key()}", 60, lambda: snapshot(provider()), max_stale=300)
     _sync_on_snap_change(s)
     return s
 
@@ -132,10 +132,8 @@ def facts(ticker):
 
 
 def sector(ticker):
-    try:
-        return cached(f"sector:{ticker}", 7 * DAY, lambda: research.sector_of(ticker, strict=True))
-    except Exception:
-        return None
+    from core.lookthrough import stock_sector
+    return stock_sector(ticker)
 
 
 def holdings():
@@ -233,8 +231,8 @@ def plan_due():
         return None
     p = current_plan(pol)
     save_plan_log(p)
-    m = memo_for(month, refresh=True)
-    return {**p, "memo_text": m["text"]}
+    m = _safe(lambda: memo_for(month, refresh=True)) or {}  # the plan is saved by now: still alert without a memo
+    return {**p, "memo_text": m.get("text")}
 
 
 # Market/portfolio/watchlist routes live in api_market.py; dip routes live in api_dips.py.
@@ -307,14 +305,18 @@ def lookthrough_sectors(positions):
 
     def compute():
         try:
-            from core.lookthrough import sector_weights
-            return {"source": "look-through", "weights": sector_weights(pos)}
+            from core.lookthrough import missing_sectors, sector_weights
+            return {"source": "look-through", "weights": sector_weights(pos), "missing": missing_sectors(pos)}
         except Exception as e:
             log.info("look-through sectors unavailable, using per-holding sectors: %s", e)
         secs = {p["code"]: sector(p["code"]) for p in pos}
         ex = exposure.analyze(positions, secs, snap()["close"])
         return {"source": "holdings", "weights": {r["name"]: r["w"] for r in ex["by_sector"]}}
-    return cached("ltsec:" + ",".join(sorted(p["code"] for p in pos)), 1800, compute, persist=False)
+    key = "ltsec:" + ",".join(sorted(p["code"] for p in pos))
+    out = cached(key, 1800, compute, persist=False)
+    if out.get("missing"):  # a failed lookup must not stand for half an hour
+        out = cached(key + ":retry", 60, compute, persist=False, max_stale=120)
+    return out
 
 
 def quote_prices(tickers):
@@ -392,7 +394,7 @@ def slice_scan():
         tickers = sorted(set(INDEX_UNIVERSE["tickers"]) | set(watch))
         close = YFinanceProvider().history(tickers, "2y")[0]
         return {"as_of": dt.datetime.now().isoformat(timespec="minutes"), "scanned": int(close.shape[1]),
-                "rows": dips.scan(close)}
+                "rows": dips.scan(dips.completed(close))}
     return cached("slicescan", 6 * 3600, run, max_stale=3 * DAY)
 
 
@@ -400,9 +402,9 @@ PRICE_TOLERANCE = 0.08  # Yahoo close vs moomoo live price: allows a normal day'
 DD_TOLERANCE = 0.03     # a dip must still be at least (trigger - tolerance) deep on moomoo's own 52-week high
 
 
-def second_source(rows):
+def second_source(rows, at_close=False):
     """Confirm each candidate's dip on moomoo's own price and 52-week high, so a bad Yahoo split or spin-off adjustment
-    cannot pass as a 25% fall. {} when moomoo is unavailable (the pick then says it is unconfirmed)."""
+    cannot pass as a 25% fall. at_close: measure the depth at our daily close, so only bad data fails it, not today's move. {} when moomoo is unavailable (the pick then says it is unconfirmed)."""
     p = provider()
     if not rows or not hasattr(p, "highs"):
         return {}
@@ -419,7 +421,7 @@ def second_source(rows):
         last, hi = h[r["ticker"]]
         if not (last > 0 and hi > 0):
             continue
-        dd = last / hi - 1
+        dd = (r["price"] if at_close else last) / hi - 1
         gap = abs(last / r["price"] - 1)
         ok = gap <= PRICE_TOLERANCE and dd <= trig + DD_TOLERANCE
         out[r["ticker"]] = {"ok": ok, "last": last, "high_52w": hi, "drawdown": dd,
@@ -441,7 +443,8 @@ def slice_candidates(month):
         return []
     s = snap()
     values = {p["code"]: float(p["value_sgd"]) for p in s["positions"]}
-    sector_w = lookthrough_sectors(s["positions"])["weights"]
+    lt = lookthrough_sectors(s["positions"])
+    sector_w = lt["weights"]
     pol = policy.get()
     rows = [r for r in rows if r["ticker"] not in skipped and not dips.in_cooldown(r["ticker"])][:8]
     second = second_source(rows)
@@ -453,7 +456,7 @@ def slice_candidates(month):
             continue
         r = {**r, "second_source": chk}
         sec = _safe(lambda t=r["ticker"]: sector(t))
-        room = min(x for x, _ in dips.limit_caps(r["ticker"], values, pol, sec, sector_w))
+        room = min(x for x, _ in dips.limit_caps(r["ticker"], values, pol, sec, sector_w, lt.get("missing")))
         out.append({**r, "sector": sec, "limit_room": room})
         if len(out) >= 5:  # enough choice; sector lookups are one request each
             break
@@ -934,7 +937,7 @@ def refresh(full: bool = False):
 
 from api_market import router as market_router, signal_for  # noqa: E402,F401
 from api_dips import (  # noqa: E402,F401
-    router as dips_router, dip_universe, next_earnings, dip_radar, dip_reconcile, dips_due,
+    router as dips_router, dip_universe, next_earnings, dip_radar, dip_reconcile, dip_calls, dips_due,
 )
 from api_memo import router as memo_router, memo_for, get_costs  # noqa: E402,F401
 from api_insights import router as insights_router  # noqa: E402

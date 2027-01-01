@@ -9,6 +9,8 @@ Regenerates the figures in `core/slice_evidence.json` (shown on Evidence, Plan a
   among index members on that day, 6-month cooldown, 25% single-stock cap, sweep to VOO after 3 months. Real fees and
   0.45% FX. Prints excess return vs all-VOO for 2012, 2016 and 2021 starts.
 - `robust2.py`: 40 random half-lists, and without the top 5 / top 10 contributors.
+- `hold_open.py`: does a dip call need acting on at once? Each call bought 0 to 7 trading days later (about a minute
+  after the first download).
 - `options.py`: the 400/100, 300/200 and S$600 deposit options.
 
 Run from this folder: `python sim2.py`, `python robust2.py`, `python options.py`. Then update

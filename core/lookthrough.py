@@ -1,10 +1,11 @@
 """What is inside the funds: look-through sectors, regions, top companies and overlap between funds.
 Fund internals come from Yahoo's fund data (sector weights and the top ~10 holdings per fund)."""
 import logging
+import time
 
 import yfinance as yf
 
-from core import funds as fund_reg, research
+from core import funds as fund_reg, research, store
 from core.cache import cached
 
 log = logging.getLogger("pivot.lookthrough")
@@ -43,35 +44,60 @@ def is_fund(ticker):
     return fund_reg.known_bucket(ticker) is not None or info(ticker).get("quoteType") == "ETF"
 
 
+_partial: dict[str, tuple[float, dict]] = {}  # funds whose sectors failed to load: retried every RETRY seconds
+RETRY = 60
+PAUSE = 1.0  # Yahoo turns away some parallel requests at startup with an empty answer; asking again a moment later works
+
+
 def fund(ticker):
-    """{sectors: {readable name: weight}, top: [{symbol, name, pct}]} or None for a non-fund."""
+    """{sectors: {readable name: weight}, top: [{symbol, name, pct}]} or None for a non-fund. Only a complete answer is
+    kept for the week; if Yahoo's sector lookup fails, the last good sectors are used and it is tried again soon."""
     def fetch():
         if not is_fund(ticker):
             return None
-        fd = yf.Ticker(ticker).funds_data
-        try:
-            sw = fd.sector_weightings or {}
-        except Exception:
-            sw = {}
+        for attempt in range(3):
+            if attempt:
+                time.sleep(PAUSE * attempt)
+            fd = yf.Ticker(ticker).funds_data
+            try:
+                sw = fd.sector_weightings or {}
+            except Exception:
+                sw = {}
+            if sw:
+                break
         try:
             th = fd.top_holdings
             top = [{"symbol": str(s), "name": str(r["Name"]), "pct": float(r["Holding Percent"])} for s, r in th.iterrows()]
         except Exception:
             top = []
-        if not sw and not top:
-            raise RuntimeError(f"no Yahoo fund data for {ticker}")
-        return {"sectors": {SECTOR_NAMES.get(k, k.replace("_", " ").title()): float(v) for k, v in sw.items() if v},
-                "top": top}
+        secs = {SECTOR_NAMES.get(k, k.replace("_", " ").title()): float(v) for k, v in sw.items() if v}
+        good = store.setting("fund_last_good", {})
+        if not secs:
+            old = good.get(ticker) or {"sectors": {}, "top": []}
+            _partial[ticker] = (time.time(), {"sectors": old["sectors"], "top": top or old["top"]})
+            raise RuntimeError(f"no Yahoo sector data for {ticker}")
+        out = {"sectors": secs, "top": top or (good.get(ticker) or {}).get("top", [])}
+        store.set_setting("fund_last_good", {**good, ticker: out})
+        _partial.pop(ticker, None)
+        return out
+    held = _partial.get(ticker)
+    if held and time.time() - held[0] < RETRY:
+        return held[1]
     try:
-        return cached(f"fundlt:{ticker}", 7 * DAY, fetch)
+        return cached(f"fundlt2:{ticker}", 7 * DAY, fetch)
     except Exception as e:
-        log.debug("fund data %s: %s", ticker, e)
-        return None
+        log.warning("fund data %s: %s", ticker, e)
+        return _partial[ticker][1] if ticker in _partial else store.setting("fund_last_good", {}).get(ticker)
+
+
+def missing_sectors(positions):
+    """Holdings whose sector is unknown right now, so a sector limit cannot be fully checked."""
+    return [t for t in _weights(positions) if not ((fund(t) or {}).get("sectors") if is_fund(t) else stock_sector(t))]
 
 
 def stock_sector(ticker):
     try:
-        return cached(f"sector:{ticker}", 7 * DAY, lambda: research.sector_of(ticker, strict=True))
+        return cached(f"sector2:{ticker}", 7 * DAY, lambda: research.sector_of(ticker, strict=True))
     except Exception:
         return None
 
@@ -208,4 +234,5 @@ def summary(positions):
         "overlap": [p for p in pairs if p],
         "tech_share": tech_share(positions),
         "notes": notes,
+        "missing": missing_sectors(positions),
     }

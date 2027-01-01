@@ -34,37 +34,53 @@ def notify(title, body):
 
 
 def check(get_snapshot, get_calendar, plan_due=None, dips_due=None):
-    sent = set(store.setting("alerts_sent", []))
-    if dips_due:
+    """Each kind of alert runs on its own, so one failing source cannot silence the others."""
+    sent = list(store.setting("alerts_sent", []))
+
+    def once(key, title, body):
+        """Remembered as soon as it is sent, so a later error cannot make it repeat."""
+        if key in sent:
+            return
+        notify(title, body)
+        sent.append(key)
+        store.set_setting("alerts_sent", sent[-200:])
+
+    def dip_alerts():
         for d in dips_due():
-            key = f"dip|{d['ticker']}|{dt.date.today().strftime('%Y-%m')}"
-            if key not in sent:
-                notify(f"Dip-buy rule met: {d['ticker']} ({d['drawdown']:.0%})",
-                       f"Still above its 200-day average. Rule suggests S${d['suggested_sgd']:.0f} from savings. "
-                       f"Historically 1 in 10 such dips lagged VOO by 40%+. Open Pivot > Plan > Dip buys.")
-                sent.add(key)
-    if plan_due:  # once a month, when the deposit shows up in moomoo (or on the fallback day)
+            c = d["call"]
+            if f"dip|{d['ticker']}|{c['date'][:7]}" in sent:  # already sent by an older version (once per month)
+                continue
+            until = f"{dt.date.fromisoformat(c['until']):%d %b}".lstrip("0")
+            once(f"dip|{d['ticker']}|{c['date']}", f"Dip-buy call: {d['ticker']} ({d['drawdown']:.0%})",
+                 f"Rule suggests up to S${d['suggested_sgd']:.0f} from savings. Open until {until}, so no need to rush. "
+                 f"Historically 1 in 10 such dips lagged VOO by 40%+. Open Pivot > Plan > Dip buys.")
+
+    def plan_alert():  # once a month, when the deposit shows up in moomoo (or on the fallback day)
         p = plan_due()
         if p:
             lines = ", ".join(f"S${l['sgd']:.0f} {l['ticker']}" for l in p["lines"])
             notify("Monthly plan ready", p.get("memo_text") or f"{lines}. Open Pivot > Plan for the reasons.")
-    # TRIM / ADD are grade D (Pivot's own tests: coin flip / no edge), so they no longer push alerts; they stay on Portfolio
-    snap = get_snapshot()
-    current = {p["code"]: p["signal"] for p in snap["positions"]}
-    store.set_setting("last_signals", current)
 
-    now = dt.datetime.now(dt.timezone.utc)
-    now_sgt = now.astimezone(SGT)
-    cal = get_calendar()
-    for _, e in cal.iterrows():
-        when = e["when"].to_pydatetime()
-        key = f"{e['event']}|{when.isoformat()}"
-        if BIG.search(e["event"]) and dt.timedelta(0) < when - now <= dt.timedelta(hours=24) and key not in sent:
-            when_sgt = when.astimezone(SGT)
-            prefix = "Today" if when_sgt.date() == now_sgt.date() else "Tomorrow"
-            notify(f"{prefix}: {e['event']}", f"{when_sgt.strftime('%a %H:%M')} SGT. Expect market-wide moves.")
-            sent.add(key)
-    store.set_setting("alerts_sent", list(sent)[-200:])
+    def signals():
+        # TRIM / ADD are grade D (Pivot's own tests: coin flip / no edge), so they no longer push alerts; they stay on Portfolio
+        store.set_setting("last_signals", {p["code"]: p["signal"] for p in get_snapshot()["positions"]})
+
+    def macro():
+        now = dt.datetime.now(dt.timezone.utc)
+        for _, e in get_calendar().iterrows():
+            when = e["when"].to_pydatetime()
+            if BIG.search(e["event"]) and dt.timedelta(0) < when - now <= dt.timedelta(hours=24):
+                when_sgt = when.astimezone(SGT)
+                prefix = "Today" if when_sgt.date() == now.astimezone(SGT).date() else "Tomorrow"
+                once(f"{e['event']}|{when.isoformat()}", f"{prefix}: {e['event']}", f"{when_sgt.strftime('%a %H:%M')} SGT. Expect market-wide moves.")
+
+    for name, job in (("dip", dip_alerts if dips_due else None), ("plan", plan_alert if plan_due else None),
+                      ("signals", signals), ("calendar", macro)):
+        try:
+            if job:
+                job()
+        except Exception as e:
+            log.warning("%s alert check failed: %s", name, e)
 
 
 def start(get_snapshot, get_calendar, plan_due=None, dips_due=None, every=600):

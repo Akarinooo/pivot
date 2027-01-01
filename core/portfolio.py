@@ -60,12 +60,12 @@ def snapshot(provider):
         c = r["code"]
         b, bname = bench_for(c)
         if has_hist(c) and b in close:
-            label, score, reasons = position_signal(close[c], close[b], bname)
+            label, score, reasons = position_signal(raw[c], close[b], bname)  # only days the stock traded
             if label == "HOLD":
                 is_add, why = addsignal.check(c, raw[c], close[b])
                 if is_add:
                     label, reasons = "ADD", why + reasons
-            vol, spark = volatility(raw[c]), [round(float(x), 4) for x in close[c].dropna().iloc[-60:]]
+            vol, spark = volatility(raw[c]), [round(float(x), 4) for x in raw[c].dropna().iloc[-60:]]
         else:
             label, score, reasons, vol, spark = "WATCH", 0, ["No price history available right now, so no signal"], None, []
         weight = r["value_sgd"] / total
@@ -75,4 +75,4 @@ def snapshot(provider):
                      "spark": spark})
 
     account = provider.account() if hasattr(provider, "account") else None
-    return {"positions": rows, "usdsgd": usdsgd, "missing": missing, "close": close, "account": account}
+    return {"positions": rows, "usdsgd": usdsgd, "missing": missing, "close": close, "traded": raw, "account": account}
